@@ -3,39 +3,33 @@
 export function classifyPagePixels(data,w,h){
  if(w<32||h<32)return {layout:'unknown',confidence:0,reason:'图像过小'};
  const aspect=w/h;
- if(aspect<=1.08)return {layout:'single',confidence:aspect<=.96?.95:.79,reason:'单页纵向轮廓'};
- // For double pages, look for a gutter shadow OR two text blocks separated by a blank central margin.
- const gray=new Uint8Array(w*h),hist=new Uint32Array(256);
- for(let i=0;i<gray.length;i++){
-  const k=i*4,v=Math.round(data[k]*.299+data[k+1]*.587+data[k+2]*.114);gray[i]=v;hist[v]++;
- }
- let acc=0,paper=255;for(let i=0;i<256;i++){acc+=hist[i];if(acc>=w*h*.82){paper=i;break}}
- const inkThreshold=Math.min(155,paper-55);
- const bandInk=(lo,hi)=>{
-  let ink=0,n=0;
-  for(let y=Math.floor(h*.17);y<Math.floor(h*.83);y+=3){
-   for(let x=Math.floor(w*lo);x<Math.floor(w*hi);x+=3){n++;if(gray[y*w+x]<inkThreshold)ink++}
-  }
-  return n?ink/n:0;
+ const light=(x,y)=>{
+  const i=(y*w+x)*4;
+  return data[i]*.299+data[i+1]*.587+data[i+2]*.114;
  };
- const left=bandInk(.13,.41),right=bandInk(.59,.87),center=bandInk(.485,.515);
- let gutterStrength=0,gutterX=null;
- const offset=Math.max(3,Math.round(w*.065));
- for(let f=.42;f<=.581;f+=.01){
-  const x=Math.round(w*f);let valid=0,positive=0,sum=0;
-  for(let y=Math.floor(h*.13);y<Math.floor(h*.87);y+=2){
-   const v=gray[y*w+x],near=(gray[y*w+Math.max(0,x-offset)]+gray[y*w+Math.min(w-1,x+offset)])/2;
-   const delta=near-v;sum+=delta;valid++;if(delta>16)positive++;
+ const offset=Math.max(4,Math.round(w*.045));
+ let strongest=0,gutter=null,partial=false;
+ for(let x=Math.ceil(w*.32);x<=w*.68;x++){
+  const hits=[0,0,0];
+  let strength=0;
+  for(let row=0;row<30;row++){
+   const y=Math.round(h*(.17+row*.66/29));
+   const seam=(light(x-1,y)+light(x,y)+light(x+1,y))/3;
+   const left=(light(x-offset,y)+light(x-2*offset,y))/2;
+   const right=(light(x+offset,y)+light(x+2*offset,y))/2;
+   const contrast=Math.min(left,right)-seam;
+   if(contrast>=20&&Math.min(left,right)>95){hits[Math.floor(row/10)]++;strength+=contrast}
   }
-  const strength=(positive/Math.max(1,valid))*(Math.max(0,sum/Math.max(1,valid))/22);
-  if(strength>gutterStrength){gutterStrength=strength;gutterX=f}
+  const coverage=Math.min(...hits);
+  if(coverage>=4)partial=true;
+  const score=coverage*10+strength/30;
+  if(coverage>=8&&score>strongest){strongest=score;gutter=(x+.5)/w}
  }
- const twoTextBlocks=paper>=170&&left>.018&&right>.018&&center<Math.min(left,right)*.38;
- const centralShadow=gutterStrength>.45;
- if(aspect>=1.27&&(centralShadow||twoTextBlocks)){
-  return {layout:'double',confidence:centralShadow?.90:.80,reason:centralShadow?'检测到连续书脊阴影':'检测到左右文本区域与中央空白',gutter:gutterX};
+ if(gutter!==null&&aspect>=1.08&&aspect*Math.min(gutter,1-gutter)>=.43){
+  return {layout:'double',confidence:.90,reason:'检测到连续书脊及两侧纸面',gutter};
  }
- return {layout:'unknown',confidence:.32,reason:'横向页面但没有足够可靠的双页证据'};
+ if(!partial&&aspect<=1.08)return {layout:'single',confidence:.79,reason:'单页纵向轮廓'};
+ return {layout:'unknown',confidence:.32,reason:'页数证据不足，请确认'};
 }
 export function classifyLayout(image){
  const max=520,scale=Math.min(1,max/Math.max(image.width,image.height));

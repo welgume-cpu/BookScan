@@ -1,4 +1,5 @@
-import {fullQuad,validQuad,detectBook,rectify,quadDifference} from './crop.js';
+import {normalizeRecord,readyCapture,orderedPages, pageRecords as collectPages} from './pages.js';
+import {fullQuad,validQuad,detectBook,rectify,quadDifference,splitQuad} from './crop.js';
 import {createPdf} from './pdf.js';
 import {classifyLayout} from './layout.js';
 const $=id=>document.getElementById(id);
@@ -19,7 +20,6 @@ function loadSettings(){try{const s=JSON.parse(localStorage.getItem('bookscan_se
 function updateOutputs(){$('splitValue').textContent=$('split').value+'%';$('marginValue').textContent=$('margin').value+'%';$('stabilityValue').textContent=(Number($('stability').value)/1000).toFixed(1)+' 秒';drawGuide()}
 function canvasBlob(canvas,quality){return new Promise((res,rej)=>canvas.toBlob(b=>b?res(b):rej(Error('无法编码照片')),'image/jpeg',quality))}
 async function imageFromBlob(blob){const bitmap=await createImageBitmap(blob);return bitmap}
-function buildPage(bitmap,rect,quality){const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(rect.w));canvas.height=Math.max(1,Math.round(rect.h));canvas.getContext('2d').drawImage(bitmap,rect.x,rect.y,rect.w,rect.h,0,0,canvas.width,canvas.height);return canvasBlob(canvas,quality)}
 let fixedQuad=null,liveQuad=null,edgeMatches=0,editQuad=null,editBitmap=null,editTarget=null,drag=-1;
 // A capture is either ONE page or TWO pages. Ambiguous layouts stay in the review queue.
 async function splitImage(blob,override=null,centerOverride=null,layoutOverride=null){
@@ -28,50 +28,39 @@ async function splitImage(blob,override=null,centerOverride=null,layoutOverride=
   const mode=$('cropMode').value,found=override||(mode==='fixed'?fixedQuad:mode==='auto'?detectBook(bitmap,bitmap.width,bitmap.height):null);
   if(!found&&mode!=='off')throw Error('未可靠识别纸张四边，请让完整页面与深色背景清晰可见');
   const m=Number($('margin').value)/100,q=found||[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];
-  const cropped=rectify(bitmap,q),w=cropped.width,h=cropped.height;
-  const center=centerOverride??Number($('split').value)/100;
   const selected=layoutOverride||$('pageMode').value;
-  const detected=selected==='auto'?classifyLayout(cropped):{layout:selected,confidence:1,reason:'用户指定'};
+  let detected={layout:selected,confidence:1,reason:'用户指定'};
+  if(selected==='auto'){
+   const preview=rectify(bitmap,q,520);
+   try{detected=classifyLayout(preview)}finally{preview.width=preview.height=1}
+  }
   const layout=detected.layout,quality=Number($('quality').value);
+  const center=centerOverride??detected.gutter??Number($('split').value)/100;
   const pages=[];
-  try{
-   if(layout==='single')pages.push({id:crypto.randomUUID(),side:'S',image:await buildPage(cropped,{x:0,y:0,w,h},quality),ocrText:null});
-   else if(layout==='double'){
-    const split=Math.max(1,Math.min(w-1,Math.round(w*center)));
-    pages.push({id:crypto.randomUUID(),side:'L',image:await buildPage(cropped,{x:0,y:0,w:split,h},quality),ocrText:null});
-    pages.push({id:crypto.randomUUID(),side:'R',image:await buildPage(cropped,{x:split,y:0,w:w-split,h},quality),ocrText:null});
-   }
-   return {pages,layout,confidence:detected.confidence,layoutReason:detected.reason,quad:q,center,
-      pending:layout==='unknown',layoutReview:layout==='unknown',cropReview:false,cropVersion:5,version:5};
-  }finally{cropped.width=cropped.height=1}
+  const add=async(side,quad)=>{
+   const canvas=rectify(bitmap,quad);
+   try{pages.push({id:crypto.randomUUID(),side,image:await canvasBlob(canvas,quality),ocrText:null})}
+   finally{canvas.width=canvas.height=1}
+  };
+  if(layout==='single')await add('S',q);
+  if(layout==='double'){
+   const [left,right]=splitQuad(q,center);
+   await add('L',left);
+   await add('R',right);
+  }
+  return {pages,layout,confidence:detected.confidence,layoutReason:detected.reason,quad:q,center,
+     pending:layout==='unknown',layoutReview:layout==='unknown',cropReview:false,cropVersion:5,version:5};
  }finally{bitmap.close()}
 }
-function readyCapture(s){return !s.pending&&!s.cropReview&&Array.isArray(s.pages)&&s.pages.length>0}
-function orderedPages(s){const pages=s.pages||[];return s.layout==='double'&&$('direction').value==='rtl'?[...pages].reverse():pages}
-async function migrateLegacyData(){
- const upgraded=[];
- for(const old of spreads){
-  if(Array.isArray(old.pages)){upgraded.push(old);continue}
-  const pages=[];
-  if(old.left)pages.push({id:crypto.randomUUID(),side:'L',image:old.left,ocrText:old.ocrLeft??null});
-  if(old.right)pages.push({id:crypto.randomUUID(),side:'R',image:old.right,ocrText:old.ocrRight??null});
-  const updated={...old,version:5,pages,layout:pages.length===2?'double':pages.length===1?'single':'unknown',
-   pending:!!old.pending||!pages.length,layoutReview:!pages.length};
-  // Legacy left/right and OCR fields remain present so the original V4 data is not destroyed.
-  await dbPut(updated);upgraded.push(updated);
- }
- spreads=upgraded;
-}
-
-function paintCrop(){if(!editBitmap)return;const c=$('cropCanvas'),ctx=c.getContext('2d');ctx.drawImage(editBitmap,0,0,c.width,c.height);const pts=editQuad.map(([x,y])=>[x*c.width,y*c.height]);ctx.fillStyle='rgba(0,0,0,.55)';ctx.beginPath();ctx.rect(0,0,c.width,c.height);ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.fill('evenodd');ctx.strokeStyle='#48ffac';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.stroke();const t=Number($('cropSplit').value)/100,lerp=(a,b)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];if($('cropLayout').value!=='single'){ctx.strokeStyle='#ffdb55';ctx.beginPath();ctx.moveTo(...lerp(pts[0],pts[1]));ctx.lineTo(...lerp(pts[3],pts[2]));ctx.stroke();}for(const [x,y] of pts){ctx.beginPath();ctx.arc(x,y,Math.max(8,c.width*.016),0,Math.PI*2);ctx.fillStyle='#48ffac';ctx.fill();ctx.strokeStyle='#123';ctx.stroke()}}
+function paintCrop(){if(!editBitmap)return;const c=$('cropCanvas'),ctx=c.getContext('2d');ctx.drawImage(editBitmap,0,0,c.width,c.height);const pts=editQuad.map(([x,y])=>[x*c.width,y*c.height]);ctx.fillStyle='rgba(0,0,0,.55)';ctx.beginPath();ctx.rect(0,0,c.width,c.height);ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.fill('evenodd');ctx.strokeStyle='#48ffac';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.stroke();const t=Number($('cropSplit').value)/100;if($('cropLayout').value==='double'){const [left]=splitQuad(pts.map(([x,y])=>[x/c.width,y/c.height]),t);ctx.strokeStyle='#ffdb55';ctx.beginPath();ctx.moveTo(left[1][0]*c.width,left[1][1]*c.height);ctx.lineTo(left[2][0]*c.width,left[2][1]*c.height);ctx.stroke();}for(const [x,y] of pts){ctx.beginPath();ctx.arc(x,y,Math.max(8,c.width*.016),0,Math.PI*2);ctx.fillStyle='#48ffac';ctx.fill();ctx.strokeStyle='#123';ctx.stroke()}}
 async function openCrop(spread=null){if(busy||ocrRunning)return;if(!spread&&!video.videoWidth){toast('请先开启摄像头');return}auto=false;$('toggleAuto').textContent='开启自动拍摄';try{editTarget=spread;editBitmap=spread?await imageFromBlob(spread.original):await createImageBitmap(captureCanvas());editQuad=(spread?.quad||fixedQuad||detectBook(editBitmap,editBitmap.width,editBitmap.height)||fullQuad()).map(p=>[...p]);$('cropSplit').value=Math.round((spread?.center??Number($('split').value)/100)*100);$('cropLayout').value=spread?.layout==='unknown'?'auto':(spread?.layout||$('pageMode').value);const c=$('cropCanvas'),scale=Math.min(1,1000/Math.max(editBitmap.width,editBitmap.height));c.width=Math.round(editBitmap.width*scale);c.height=Math.round(editBitmap.height*scale);$('cropTitle').textContent=spread?'修正本次拍摄':'校准固定机位裁边';$('cropDialog').showModal();paintCrop()}catch(e){toast('无法打开裁边：'+e.message)}}
 function closeCrop(){if(editBitmap)editBitmap.close();editBitmap=null;editTarget=null;drag=-1}
-function initCrop(){const c=$('cropCanvas');const point=e=>{const r=c.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]};c.onpointerdown=e=>{const p=point(e);drag=editQuad.reduce((best,q,i)=>Math.hypot(q[0]-p[0],q[1]-p[1])<Math.hypot(editQuad[best][0]-p[0],editQuad[best][1]-p[1])?i:best,0);c.setPointerCapture(e.pointerId)};c.onpointermove=e=>{if(drag<0)return;const q=editQuad.map(p=>[...p]);q[drag]=point(e);if(validQuad(q)){editQuad=q;paintCrop()}};c.onpointerup=c.onpointercancel=()=>drag=-1;$('cropSplit').oninput=paintCrop;$('cropLayout').onchange=paintCrop;$('cropReset').onclick=()=>{editQuad=fullQuad();paintCrop()};$('cropDetect').onclick=()=>{const q=detectBook(editBitmap,editBitmap.width,editBitmap.height);if(q){editQuad=q;paintCrop()}else toast('未可靠识别，请手动拖动四角')};$('cropCancel').onclick=()=>$('cropDialog').close();$('cropDialog').onclose=closeCrop;$('calibrate').onclick=()=>openCrop();$('cropMode').onchange=()=>{liveQuad=null;edgeMatches=0;persistSettings();drawGuide()};$('cropSave').onclick=async()=>{if(!validQuad(editQuad)||busy)return;busy=true;try{const q=editQuad.map(p=>[...p]),center=Number($('cropSplit').value)/100;if(editTarget){const pages=await splitImage(editTarget.original,q,center,$('cropLayout').value),updated={...editTarget,...pages};delete updated.ocrLeft;delete updated.ocrRight;await dbPut(updated);spreads=spreads.map(s=>s.id===updated.id?updated:s);await render();updateOcrUI();runSearch();toast(updated.pending?'已保存原图，请选择单页或双页以完成确认':'裁边与页数已更新，该组需重新 OCR')}else{fixedQuad=q;$('cropMode').value='fixed';$('split').value=Math.round(center*100);updateOutputs();await persistSettings();toast('固定裁边已保存，后续拍摄自动使用')}$('cropDialog').close()}catch(e){toast('裁边失败：'+e.message)}finally{busy=false}}}
+function initCrop(){const c=$('cropCanvas');const point=e=>{const r=c.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]};c.onpointerdown=e=>{const p=point(e);drag=editQuad.reduce((best,q,i)=>Math.hypot(q[0]-p[0],q[1]-p[1])<Math.hypot(editQuad[best][0]-p[0],editQuad[best][1]-p[1])?i:best,0);c.setPointerCapture(e.pointerId)};c.onpointermove=e=>{if(drag<0)return;const q=editQuad.map(p=>[...p]);q[drag]=point(e);if(validQuad(q)){editQuad=q;paintCrop()}};c.onpointerup=c.onpointercancel=()=>drag=-1;$('cropSplit').oninput=paintCrop;$('cropLayout').onchange=paintCrop;$('cropReset').onclick=()=>{editQuad=fullQuad();paintCrop()};$('cropDetect').onclick=()=>{const q=detectBook(editBitmap,editBitmap.width,editBitmap.height);if(q){editQuad=q;paintCrop()}else toast('未可靠识别，请手动拖动四角')};$('cropCancel').onclick=()=>$('cropDialog').close();$('cropDialog').onclose=closeCrop;$('calibrate').onclick=()=>openCrop();$('cropMode').onchange=()=>{liveQuad=null;edgeMatches=0;persistSettings();drawGuide()};$('cropSave').onclick=async()=>{if(!validQuad(editQuad)||busy)return;busy=true;try{const q=editQuad.map(p=>[...p]),center=Number($('cropSplit').value)/100;if(editTarget){const pages=await splitImage(editTarget.original,q,center,$('cropLayout').value),updated={...editTarget,...pages,pages:pages.pending?editTarget.pages:pages.pages};delete updated.ocrLeft;delete updated.ocrRight;await dbPut(updated);spreads=spreads.map(s=>s.id===updated.id?updated:s);await render();updateOcrUI();runSearch();toast(updated.pending?'已保存原图，请选择单页或双页以完成确认':'裁边与页数已更新，该组需重新 OCR')}else{fixedQuad=q;$('cropMode').value='fixed';$('split').value=Math.round(center*100);updateOutputs();await persistSettings();toast('固定裁边已保存，后续拍摄自动使用')}$('cropDialog').close()}catch(e){toast('裁边失败：'+e.message)}finally{busy=false}}}
 function sorted(){return [...spreads].sort((a,b)=>a.order-b.order)}
 async function saveSpread(original,result){
  const order=spreads.length?Math.max(...spreads.map(s=>s.order))+1:1;
  const entry={id:crypto.randomUUID(),order,original,...result,created:Date.now()};
- await dbPut(entry);spreads.push(entry);lastAt=performance.now();await render();updateOcrUI();return entry;
+ await dbPut(entry);spreads.push(entry);lastAt=performance.now();await render();updateOcrUI();runSearch();return entry;
 }
 async function addSpread(original,imported=false,expected=null){
  if(busy||ocrRunning)return false;busy=true;
@@ -115,7 +104,7 @@ let taking=false,retryAt=0;
 async function captureNow(){if(busy||taking||ocrRunning||!video.videoWidth)return;taking=true;try{const frame=readFrame(),expected=$('cropMode').value==='auto'&&auto?liveQuad:null;const canvas=captureCanvas();const blob=await canvasBlob(canvas,.94);canvas.width=canvas.height=1;const ok=await addSpread(blob,false,expected);if(ok){lastCaptured=frame;initialReady=true;motionSeen=false;stableAt=performance.now()}else{retryAt=performance.now()+1200;edgeMatches=0}}catch(e){toast(e.message);retryAt=performance.now()+1200}finally{taking=false}}
 function readFrame(){if(video.readyState<2)return null;sampleCtx.drawImage(video,0,0,64,48);const rgba=sampleCtx.getImageData(0,0,64,48).data;const out=new Uint8Array(64*48);for(let i=0;i<out.length;i++)out[i]=(rgba[i*4]*3+rgba[i*4+1]*6+rgba[i*4+2])/10;return out}
 function difference(a,b){if(!a||!b)return 255;let total=0;for(let i=0;i<a.length;i+=2)total+=Math.abs(a[i]-b[i]);return total/(a.length/2)}
-function drawGuide(){const w=guide.clientWidth,h=guide.clientHeight;if(!w||!h)return;const ratio=window.devicePixelRatio||1;guide.width=Math.round(w*ratio);guide.height=Math.round(h*ratio);const c=guide.getContext('2d');c.scale(ratio,ratio);const split=Number($('split').value)/100;const m=Number($('margin').value)/100;const rect=video.getBoundingClientRect(),wrap=$('cameraFrame').getBoundingClientRect();let x=0,y=0,vw=w,vh=h;if(video.videoWidth&&video.videoHeight){const scale=Math.min(w/video.videoWidth,h/video.videoHeight);vw=video.videoWidth*scale;vh=video.videoHeight*scale;x=(w-vw)/2;y=(h-vh)/2}const mode=$('cropMode').value,q=mode==='auto'?liveQuad:mode==='fixed'?fixedQuad:[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];if(!q)return;const p=q.map(([a,b])=>[x+vw*a,y+vh*b]);c.strokeStyle=mode==='auto'&&edgeMatches<2?'#ffbd4a':'#4ef6b0';c.lineWidth=2;c.setLineDash([8,5]);c.beginPath();c.moveTo(...p[0]);p.slice(1).forEach(k=>c.lineTo(...k));c.closePath();c.stroke();c.strokeStyle='#ffd761';c.beginPath();const lerp=(a,b)=>[a[0]+(b[0]-a[0])*split,a[1]+(b[1]-a[1])*split];c.moveTo(...lerp(p[0],p[1]));c.lineTo(...lerp(p[3],p[2]));c.stroke();}
+function drawGuide(){const w=guide.clientWidth,h=guide.clientHeight;if(!w||!h)return;const ratio=window.devicePixelRatio||1;guide.width=Math.round(w*ratio);guide.height=Math.round(h*ratio);const c=guide.getContext('2d');c.scale(ratio,ratio);const split=Number($('split').value)/100;const m=Number($('margin').value)/100;const rect=video.getBoundingClientRect(),wrap=$('cameraFrame').getBoundingClientRect();let x=0,y=0,vw=w,vh=h;if(video.videoWidth&&video.videoHeight){const scale=Math.min(w/video.videoWidth,h/video.videoHeight);vw=video.videoWidth*scale;vh=video.videoHeight*scale;x=(w-vw)/2;y=(h-vh)/2}const mode=$('cropMode').value,q=mode==='auto'?liveQuad:mode==='fixed'?fixedQuad:[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];if(!q)return;const p=q.map(([a,b])=>[x+vw*a,y+vh*b]);c.strokeStyle=mode==='auto'&&edgeMatches<2?'#ffbd4a':'#4ef6b0';c.lineWidth=2;c.setLineDash([8,5]);c.beginPath();c.moveTo(...p[0]);p.slice(1).forEach(k=>c.lineTo(...k));c.closePath();c.stroke();if($('pageMode').value!=='double')return;c.strokeStyle='#ffd761';c.beginPath();const lerp=(a,b)=>[a[0]+(b[0]-a[0])*split,a[1]+(b[1]-a[1])*split];c.moveTo(...lerp(p[0],p[1]));c.lineTo(...lerp(p[3],p[2]));c.stroke();}
 let lastDetect=0;
 function tick(time){animation=requestAnimationFrame(tick);if(!stream||busy||taking||ocrRunning)return;
  if(time-lastDetect>420&&video.videoWidth&&$('cropMode').value==='auto'){
@@ -139,7 +128,7 @@ async function startCamera(){if(!navigator.mediaDevices?.getUserMedia){toast('�
 function stopCamera(){auto=false;liveQuad=null;edgeMatches=0;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;cancelAnimationFrame(animation);$('emptyCamera').style.display='';$('startCamera').disabled=false;$('stopCamera').disabled=true;$('capture').disabled=true;$('toggleAuto').disabled=true;$('toggleAuto').textContent='开启自动拍摄';status('未启动')}
 function download(blob,name){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
 function filename(){return ($('bookTitle').value.trim()||'BookScan').replace(/[\\/:*?"<>|]/g,'_').slice(0,80)}
-function pageSequence(){return sorted().filter(readyCapture).flatMap(s=>orderedPages(s).map(p=>p.image))}
+function pageSequence(){return pageRecords().map(({page})=>page.image)}
 let galleryUrls=[];
 async function render(){
  for(const url of galleryUrls)URL.revokeObjectURL(url);galleryUrls=[];
@@ -152,7 +141,7 @@ async function render(){
  if(!captures.length){$('gallery').innerHTML='<div class="empty-gallery">尚无扫描页。可导入单页封面或打开的双页书本照片。</div>';return}
  let number=0;
  for(let n=0;n<captures.length;n++){
-  const capture=captures[n];const items=readyCapture(capture)?orderedPages(capture):[null];
+  const capture=captures[n];const items=readyCapture(capture)?orderedPages(capture,$('direction').value):[null];
   for(const page of items){
    if(page)number++;
    const card=document.createElement('div');card.className='page-card';if(!page)card.classList.add('needs-review');
@@ -171,7 +160,7 @@ async function render(){
     btn('删除本页',()=>deleteOnePage(capture,page.id),'delete');
     card.id='page-'+number;card.dataset.number=String(number);
    }else{
-    btn('删除本次',async()=>{if(busy||ocrRunning)return;if(!confirm('删除本次待确认照片？'))return;await dbDelete(capture.id);spreads=spreads.filter(x=>x.id!==capture.id);await render();updateOcrUI()},'delete');
+    btn('删除本次',async()=>{if(busy||ocrRunning)return;if(!confirm('删除本次待确认照片？'))return;await dbDelete(capture.id);spreads=spreads.filter(x=>x.id!==capture.id);await render();updateOcrUI();runSearch()},'delete');
    }
    card.append(img,meta,actions);$('gallery').append(card);
   }
@@ -190,7 +179,8 @@ async function resplitAll(){
   for(const capture of sorted()){
    try{
     const result=await splitImage(capture.original,null,null,'auto');
-    const updated={...capture,...result};delete updated.ocrLeft;delete updated.ocrRight;
+    const updated={...capture,...result,pages:result.pending?capture.pages:result.pages};
+    if(!result.pending){delete updated.ocrLeft;delete updated.ocrRight}
     await dbPut(updated);Object.assign(capture,updated);
     if(result.pending)failed.push(i+1);else ok++;
    }catch(e){
@@ -205,23 +195,21 @@ async function resplitAll(){
 
 // Original photos are exported individually through the browser share/download manager.
 async function backupOriginals(){if(!spreads.length)return;if(!confirm('将逐张下载拍摄原图。iPad Safari 可能要求允许多个下载项目。继续吗？'))return;let i=0;for(const spread of sorted()){download(spread.original,`${filename()}_原图_${String(++i).padStart(4,'0')}.jpg`);await new Promise(r=>setTimeout(r,250))}toast(`已请求下载 ${i} 张原图；请检查浏览器是否拦截批量下载`)}
-async function undo(){if(busy||ocrRunning){toast('请先停止文字识别');return}const last=sorted().at(-1);if(!last)return;await dbDelete(last.id);spreads=spreads.filter(s=>s.id!==last.id);await render();updateOcrUI();toast('已撤销最后一组')}
+async function undo(){if(busy||ocrRunning){toast('请先停止文字识别');return}const last=sorted().at(-1);if(!last)return;await dbDelete(last.id);spreads=spreads.filter(s=>s.id!==last.id);await render();updateOcrUI();runSearch();toast('已撤销最后一组')}
 
 // Search index lives alongside image blobs in the existing IndexedDB spread records.
 // The OCR result is text-only and never leaves the device; OCR files arrive from a public CDN.
-function pageRecords(){
- const result=[];
- for(const capture of sorted()){
-  if(!readyCapture(capture))continue;
-  for(const page of orderedPages(capture))result.push({capture,page,number:result.length+1,text:page.ocrText??null});
- }
- return result;
+function pageRecords(){return collectPages(spreads,$('direction').value)}
+async function savePageText(entry,text){
+ const pages=entry.capture.pages.map(page=>page===entry.page?{...page,ocrText:text}:page);
+ await dbPut({...entry.capture,pages});
+ entry.page.ocrText=text;
 }
 
 function updateOcrUI(){
   const pages=pageRecords(),done=pages.filter(p=>p.text!==null).length;
   $('ocrCoverage').textContent=`已识别 ${done} / ${pages.length} 页`;
-  $('startOcr').disabled=!pages.some(p=>!p.blocked&&p.text===null)||ocrRunning;
+  $('startOcr').disabled=!pages.some(p=>p.text===null)||ocrRunning;
   $('stopOcr').disabled=!ocrRunning;
   $('startOcr').textContent=ocrRunning?'正在识别…':done===pages.length&&pages.length?'已全部识别':'识别未处理书页';
 }
@@ -237,7 +225,7 @@ function loadTesseract(){
 }
 async function startOCR(){
   if(busy||ocrRunning||!db||!spreads.length)return;
-  const pages=pageRecords().filter(p=>!p.blocked&&p.text===null);if(!pages.length)return;
+  const pages=pageRecords().filter(p=>p.text===null);if(!pages.length)return;
   if(stream){stopCamera();toast('OCR 占用较多资源，已关闭摄像头；识别完可重新开启')}
   ocrRunning=true;ocrStopRequested=false;updateOcrUI();let worker;
   try{
@@ -253,8 +241,7 @@ async function startOCR(){
       try{
         const result=await worker.recognize(url);
         const text=String(result.data?.text??'');
-        page.page.ocrText=text;
-        await dbPut(page.capture);completed++;
+        await savePageText(page,text);completed++;
       }finally{URL.revokeObjectURL(url)}
       updateOcrUI();runSearch();
       // Yield to touch events and Safari's UI between pages.
@@ -306,9 +293,9 @@ function openOcrEditor(captureId,pageId){
   $('ocrEditor').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
 async function saveOcrEditor(){
-  if(!editorPage)return;const page=pageRecords().find(p=>p.capture.id===editorPage.captureId&&p.page.id===editorPage.pageId);
-  if(!page)return;page.page.ocrText=$('ocrText').value;try{await dbPut(page.capture);updateOcrUI();runSearch();toast('文字校对已保存到本机')}catch(error){toast('保存失败：'+error.message)}
+  if(!editorPage||busy||ocrRunning)return;const page=pageRecords().find(p=>p.capture.id===editorPage.captureId&&p.page.id===editorPage.pageId);
+  if(!page)return;busy=true;try{await savePageText(page,$('ocrText').value);updateOcrUI();runSearch();toast('文字校对已保存到本机')}catch(error){toast('保存失败：'+error.message)}finally{busy=false}
 }
 
-async function init(){initCrop();loadSettings();try{db=await openDB();spreads=await dbAll();await migrateLegacyData();await render();updateOcrUI()}catch(e){toast('本机存储不可用：'+e.message)}$('startCamera').onclick=startCamera;$('stopCamera').onclick=stopCamera;$('capture').onclick=captureNow;$('toggleAuto').onclick=()=>{auto=!auto;$('toggleAuto').textContent=auto?'暂停自动拍摄':'开启自动拍摄';lastFrame=null;lastCaptured=null;stableAt=0;motionSeen=false;initialReady=false;lastAt=0;edgeMatches=0;retryAt=0;status(auto?'自动拍摄已开启':'自动拍摄已暂停',auto)};$('undo').onclick=undo;$('fileInput').onchange=async e=>{await processFiles([...e.target.files]);e.target.value=''};$('exportPdf').onclick=exportPdf;$('resplit').onclick=resplitAll;$('downloadBackup').onclick=backupOriginals;$('clearAll').onclick=async()=>{if(busy||ocrRunning){toast('请先停止当前处理');return}if(!spreads.length)return;if(!confirm('永久删除当前所有扫描记录和原始照片？建议先导出 PDF 与备份。'))return;for(const s of spreads)await dbDelete(s.id);spreads=[];await render();updateOcrUI();$('searchResults').replaceChildren();toast('当前书籍已清空')};for(const id of ['split','margin','stability','quality','bookTitle','direction','pageMode'])$(id).addEventListener('change',async()=>{updateOutputs();await persistSettings();if(id==='direction'){await render();updateOcrUI();runSearch()}});$('startOcr').onclick=startOCR;$('stopOcr').onclick=()=>{ocrStopRequested=true;$('ocrProgress').textContent='停止请求已收到；当前页完成后退出'};$('searchButton').onclick=runSearch;$('searchInput').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,180)});$('ocrLanguage').addEventListener('change',updateOcrUI);$('closeEditor').onclick=()=>{$('ocrEditor').hidden=true;editorPage=null};$('saveOcrText').onclick=saveOcrEditor;window.addEventListener('resize',drawGuide);document.addEventListener('visibilitychange',()=>{if(document.hidden&&auto){auto=false;$('toggleAuto').textContent='开启自动拍摄';status('已暂停：页面进入后台')}});if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{})}
+async function init(){initCrop();loadSettings();try{db=await openDB();spreads=(await dbAll()).map(normalizeRecord);await render();updateOcrUI()}catch(e){toast('本机存储不可用：'+e.message)}$('startCamera').onclick=startCamera;$('stopCamera').onclick=stopCamera;$('capture').onclick=captureNow;$('toggleAuto').onclick=()=>{auto=!auto;$('toggleAuto').textContent=auto?'暂停自动拍摄':'开启自动拍摄';lastFrame=null;lastCaptured=null;stableAt=0;motionSeen=false;initialReady=false;lastAt=0;edgeMatches=0;retryAt=0;status(auto?'自动拍摄已开启':'自动拍摄已暂停',auto)};$('undo').onclick=undo;$('fileInput').onchange=async e=>{await processFiles([...e.target.files]);e.target.value=''};$('exportPdf').onclick=exportPdf;$('resplit').onclick=resplitAll;$('downloadBackup').onclick=backupOriginals;$('clearAll').onclick=async()=>{if(busy||ocrRunning){toast('请先停止当前处理');return}if(!spreads.length)return;if(!confirm('永久删除当前所有扫描记录和原始照片？建议先导出 PDF 与备份。'))return;for(const s of spreads)await dbDelete(s.id);spreads=[];await render();updateOcrUI();$('searchResults').replaceChildren();toast('当前书籍已清空')};for(const id of ['split','margin','stability','quality','bookTitle','direction','pageMode'])$(id).addEventListener('change',async()=>{updateOutputs();await persistSettings();if(id==='direction'){await render();updateOcrUI();runSearch()}});$('startOcr').onclick=startOCR;$('stopOcr').onclick=()=>{ocrStopRequested=true;$('ocrProgress').textContent='停止请求已收到；当前页完成后退出'};$('searchButton').onclick=runSearch;$('searchInput').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,180)});$('ocrLanguage').addEventListener('change',updateOcrUI);$('closeEditor').onclick=()=>{$('ocrEditor').hidden=true;editorPage=null};$('saveOcrText').onclick=saveOcrEditor;window.addEventListener('resize',drawGuide);document.addEventListener('visibilitychange',()=>{if(document.hidden&&auto){auto=false;$('toggleAuto').textContent='开启自动拍摄';status('已暂停：页面进入后台')}});if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{})}
 init();
