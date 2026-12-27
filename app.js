@@ -1,44 +1,47 @@
 import {normalizeRecord,readyCapture,orderedPages, pageRecords as collectPages} from './pages.js';
-import {fullQuad,validQuad,detectBook,rectify,quadDifference,splitQuad} from './crop.js';
+import {fullQuad,validQuad,detectBook,rectify,sourcePixels,rectifyPixels,quadDifference,splitQuad} from './crop.js';
 import {createPdf} from './pdf.js';
-import {classifyLayout} from './layout.js';
+import {classifyPagePixels} from './layout.js';
+import {WIDTH,HEIGHT,frameFromPixels,TurnDetector} from './turn.js';
+import {EdgeTracker,previewScanner} from './edges.js';
 const $=id=>document.getElementById(id);
 const DB_NAME='bookscan_v1',STORE='spreads';
-let db,stream=null,auto=false,busy=false,spreads=[],lastFrame=null,lastCaptured=null,lastAt=0,stableAt=0,motionSeen=false,initialReady=false,animation=0,frameClock=0,toastTimer,ocrRunning=false,ocrStopRequested=false,editorPage=null,searchTimer=null;
-const sample=document.createElement('canvas');sample.width=64;sample.height=48;
+let db,stream=null,auto=false,busy=false,spreads=[],animation=0,toastTimer,ocrRunning=false,ocrStopRequested=false,editorPage=null,searchTimer=null;
+const sample=document.createElement('canvas');sample.width=WIDTH;sample.height=HEIGHT;
 const sampleCtx=sample.getContext('2d',{willReadFrequently:true});
 const guide=$('guide'),video=$('video');
 function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),4500)}
-function status(msg,active=false){$('feedback').textContent=msg;$('statusBadge').textContent=msg;$('statusBadge').classList.toggle('active',active)}
-function request(tx){return new Promise((res,rej)=>{tx.onsuccess=()=>res(tx.result);tx.onerror=()=>rej(tx.error)})}
+function status(msg,active=false){if($('feedback').textContent===msg&&$('statusBadge').classList.contains('active')===active)return;$('feedback').textContent=msg;$('statusBadge').textContent=msg;$('statusBadge').classList.toggle('active',active)}
 function openDB(){return new Promise((resolve,reject)=>{const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{req.result.createObjectStore(STORE,{keyPath:'id'})};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
 function dbAll(){return new Promise((res,rej)=>{const q=db.transaction(STORE,'readonly').objectStore(STORE).getAll();q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}
-function dbPut(s){return new Promise((res,rej)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(s);tx.oncomplete=res;tx.onerror=()=>rej(tx.error)})}
-function dbDelete(id){return new Promise((res,rej)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).delete(id);tx.oncomplete=res;tx.onerror=()=>rej(tx.error)})}
-async function persistSettings(){localStorage.setItem('bookscan_settings',JSON.stringify({title:$('bookTitle').value,direction:$('direction').value,split:$('split').value,margin:$('margin').value,stability:$('stability').value,quality:$('quality').value,cropMode:$('cropMode').value,pageMode:$('pageMode').value,fixedQuad}))}
+function dbPut(s){return new Promise((res,rej)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(s);tx.oncomplete=res;tx.onabort=tx.onerror=()=>rej(tx.error)})}
+function dbDelete(id){return new Promise((res,rej)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).delete(id);tx.oncomplete=res;tx.onabort=tx.onerror=()=>rej(tx.error)})}
+async function persistSettings(){localStorage.setItem('bookscan_settings',JSON.stringify({title:$('bookTitle').value,direction:$('direction').value,split:$('split').value,margin:$('margin').value,stability:$('stability').value,sensitivity:$('sensitivity').value,quality:$('quality').value,cropMode:$('cropMode').value,pageMode:$('pageMode').value,fixedQuad}))}
 function loadSettings(){try{const s=JSON.parse(localStorage.getItem('bookscan_settings')||'{}');for(const [key,value] of Object.entries(s)){const id=key==='title'?'bookTitle':key;if(key==='fixedQuad'){if(value&&validQuad(value))fixedQuad=value}else if($(id))$(id).value=value}}catch{}if(localStorage.getItem('bookscan_auto_v4')!=='1'){$('cropMode').value='auto';localStorage.setItem('bookscan_auto_v4','1');persistSettings()}updateOutputs()}
 function updateOutputs(){$('splitValue').textContent=$('split').value+'%';$('marginValue').textContent=$('margin').value+'%';$('stabilityValue').textContent=(Number($('stability').value)/1000).toFixed(1)+' 秒';drawGuide()}
 function canvasBlob(canvas,quality){return new Promise((res,rej)=>canvas.toBlob(b=>b?res(b):rej(Error('无法编码照片')),'image/jpeg',quality))}
 async function imageFromBlob(blob){const bitmap=await createImageBitmap(blob);return bitmap}
-let fixedQuad=null,liveQuad=null,edgeMatches=0,editQuad=null,editBitmap=null,editTarget=null,drag=-1;
+let fixedQuad=null,editQuad=null,editBitmap=null,editTarget=null,drag=-1;
 // A capture is either ONE page or TWO pages. Ambiguous layouts stay in the review queue.
-async function splitImage(blob,override=null,centerOverride=null,layoutOverride=null){
- const bitmap=await imageFromBlob(blob);
+async function splitImage(blob,override=null,centerOverride=null,layoutOverride=null,source=null,expected=null){
+ const bitmap=source||await imageFromBlob(blob);
  try{
-  const mode=$('cropMode').value,found=override||(mode==='fixed'?fixedQuad:mode==='auto'?detectBook(bitmap,bitmap.width,bitmap.height):null);
-  if(!found&&mode!=='off')throw Error('未可靠识别纸张四边，请让完整页面与深色背景清晰可见');
+  const mode=$('cropMode').value,found=override||(mode==='fixed'?fixedQuad:mode==='auto'?detectBook(bitmap,bitmap.width,bitmap.height,expected?384:440):null);
+  if(expected&&quadDifference(found,expected)>.04)throw Error('拍摄瞬间四边发生变化，等待重新锁定');
+  if(!found&&mode!=='off')throw Error('未找到四边，请让书本四周露出一圈颜色不同的桌面');
   const m=Number($('margin').value)/100,q=found||[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];
   const selected=layoutOverride||$('pageMode').value;
+  const pixels=sourcePixels(bitmap);
   let detected={layout:selected,confidence:1,reason:'用户指定'};
   if(selected==='auto'){
-   const preview=rectify(bitmap,q,520);
-   try{detected=classifyLayout(preview)}finally{preview.width=preview.height=1}
+   const preview=rectifyPixels(pixels,q,520);
+   detected=classifyPagePixels(preview.data,preview.width,preview.height);
   }
   const layout=detected.layout,quality=Number($('quality').value);
   const center=centerOverride??detected.gutter??Number($('split').value)/100;
   const pages=[];
   const add=async(side,quad)=>{
-   const canvas=rectify(bitmap,quad);
+   const canvas=rectify(pixels,quad);
    try{pages.push({id:crypto.randomUUID(),side,image:await canvasBlob(canvas,quality),ocrText:null})}
    finally{canvas.width=canvas.height=1}
   };
@@ -50,25 +53,25 @@ async function splitImage(blob,override=null,centerOverride=null,layoutOverride=
   }
   return {pages,layout,confidence:detected.confidence,layoutReason:detected.reason,quad:q,center,
      pending:layout==='unknown',layoutReview:layout==='unknown',cropReview:false,cropVersion:5,version:5};
- }finally{bitmap.close()}
+ }finally{if(!source)bitmap.close()}
 }
 function paintCrop(){if(!editBitmap)return;const c=$('cropCanvas'),ctx=c.getContext('2d');ctx.drawImage(editBitmap,0,0,c.width,c.height);const pts=editQuad.map(([x,y])=>[x*c.width,y*c.height]);ctx.fillStyle='rgba(0,0,0,.55)';ctx.beginPath();ctx.rect(0,0,c.width,c.height);ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.fill('evenodd');ctx.strokeStyle='#48ffac';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(...pts[0]);pts.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();ctx.stroke();const t=Number($('cropSplit').value)/100;if($('cropLayout').value==='double'){const [left]=splitQuad(pts.map(([x,y])=>[x/c.width,y/c.height]),t);ctx.strokeStyle='#ffdb55';ctx.beginPath();ctx.moveTo(left[1][0]*c.width,left[1][1]*c.height);ctx.lineTo(left[2][0]*c.width,left[2][1]*c.height);ctx.stroke();}for(const [x,y] of pts){ctx.beginPath();ctx.arc(x,y,Math.max(8,c.width*.016),0,Math.PI*2);ctx.fillStyle='#48ffac';ctx.fill();ctx.strokeStyle='#123';ctx.stroke()}}
 async function openCrop(spread=null){if(busy||ocrRunning)return;if(!spread&&!video.videoWidth){toast('请先开启摄像头');return}auto=false;$('toggleAuto').textContent='开启自动拍摄';try{editTarget=spread;editBitmap=spread?await imageFromBlob(spread.original):await createImageBitmap(captureCanvas());editQuad=(spread?.quad||fixedQuad||detectBook(editBitmap,editBitmap.width,editBitmap.height)||fullQuad()).map(p=>[...p]);$('cropSplit').value=Math.round((spread?.center??Number($('split').value)/100)*100);$('cropLayout').value=spread?.layout==='unknown'?'auto':(spread?.layout||$('pageMode').value);const c=$('cropCanvas'),scale=Math.min(1,1000/Math.max(editBitmap.width,editBitmap.height));c.width=Math.round(editBitmap.width*scale);c.height=Math.round(editBitmap.height*scale);$('cropTitle').textContent=spread?'修正本次拍摄':'校准固定机位裁边';$('cropDialog').showModal();paintCrop()}catch(e){toast('无法打开裁边：'+e.message)}}
 function closeCrop(){if(editBitmap)editBitmap.close();editBitmap=null;editTarget=null;drag=-1}
-function initCrop(){const c=$('cropCanvas');const point=e=>{const r=c.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]};c.onpointerdown=e=>{const p=point(e);drag=editQuad.reduce((best,q,i)=>Math.hypot(q[0]-p[0],q[1]-p[1])<Math.hypot(editQuad[best][0]-p[0],editQuad[best][1]-p[1])?i:best,0);c.setPointerCapture(e.pointerId)};c.onpointermove=e=>{if(drag<0)return;const q=editQuad.map(p=>[...p]);q[drag]=point(e);if(validQuad(q)){editQuad=q;paintCrop()}};c.onpointerup=c.onpointercancel=()=>drag=-1;$('cropSplit').oninput=paintCrop;$('cropLayout').onchange=paintCrop;$('cropReset').onclick=()=>{editQuad=fullQuad();paintCrop()};$('cropDetect').onclick=()=>{const q=detectBook(editBitmap,editBitmap.width,editBitmap.height);if(q){editQuad=q;paintCrop()}else toast('未可靠识别，请手动拖动四角')};$('cropCancel').onclick=()=>$('cropDialog').close();$('cropDialog').onclose=closeCrop;$('calibrate').onclick=()=>openCrop();$('cropMode').onchange=()=>{liveQuad=null;edgeMatches=0;persistSettings();drawGuide()};$('cropSave').onclick=async()=>{if(!validQuad(editQuad)||busy)return;busy=true;try{const q=editQuad.map(p=>[...p]),center=Number($('cropSplit').value)/100;if(editTarget){const pages=await splitImage(editTarget.original,q,center,$('cropLayout').value),updated={...editTarget,...pages,pages:pages.pending?editTarget.pages:pages.pages};delete updated.ocrLeft;delete updated.ocrRight;await dbPut(updated);spreads=spreads.map(s=>s.id===updated.id?updated:s);await render();updateOcrUI();runSearch();toast(updated.pending?'已保存原图，请选择单页或双页以完成确认':'裁边与页数已更新，该组需重新 OCR')}else{fixedQuad=q;$('cropMode').value='fixed';$('split').value=Math.round(center*100);updateOutputs();await persistSettings();toast('固定裁边已保存，后续拍摄自动使用')}$('cropDialog').close()}catch(e){toast('裁边失败：'+e.message)}finally{busy=false}}}
+function initCrop(){const c=$('cropCanvas');const point=e=>{const r=c.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]};c.onpointerdown=e=>{const p=point(e);drag=editQuad.reduce((best,q,i)=>Math.hypot(q[0]-p[0],q[1]-p[1])<Math.hypot(editQuad[best][0]-p[0],editQuad[best][1]-p[1])?i:best,0);c.setPointerCapture(e.pointerId)};c.onpointermove=e=>{if(drag<0)return;const q=editQuad.map(p=>[...p]);q[drag]=point(e);if(validQuad(q)){editQuad=q;paintCrop()}};c.onpointerup=c.onpointercancel=()=>drag=-1;$('cropSplit').oninput=paintCrop;$('cropLayout').onchange=paintCrop;$('cropReset').onclick=()=>{editQuad=fullQuad();paintCrop()};$('cropDetect').onclick=()=>{const q=detectBook(editBitmap,editBitmap.width,editBitmap.height);if(q){editQuad=q;paintCrop()}else toast('未可靠识别，请手动拖动四角')};$('cropCancel').onclick=()=>$('cropDialog').close();$('cropDialog').onclose=closeCrop;$('calibrate').onclick=()=>openCrop();$('cropMode').onchange=()=>{resetPreview();persistSettings();
+ $('cropStatus').textContent=$('cropMode').value==='auto'?'请让书本完整入镜，四周露出桌面。':$('cropMode').value==='fixed'?'固定机位需要先校准四角。':'按指定比例裁边。'};$('cropSave').onclick=async()=>{if(!validQuad(editQuad)||busy)return;busy=true;try{const q=editQuad.map(p=>[...p]),center=Number($('cropSplit').value)/100;if(editTarget){const pages=await splitImage(editTarget.original,q,center,$('cropLayout').value),updated={...editTarget,...pages,pages:pages.pending?editTarget.pages:pages.pages};delete updated.ocrLeft;delete updated.ocrRight;await dbPut(updated);spreads=spreads.map(s=>s.id===updated.id?updated:s);await render();updateOcrUI();runSearch();toast(updated.pending?'已保存原图，请选择单页或双页以完成确认':'裁边与页数已更新，该组需重新 OCR')}else{fixedQuad=q;$('cropMode').value='fixed';$('split').value=Math.round(center*100);updateOutputs();await persistSettings();toast('固定裁边已保存，后续拍摄自动使用')}$('cropDialog').close()}catch(e){toast('裁边失败：'+e.message)}finally{busy=false}}}
 function sorted(){return [...spreads].sort((a,b)=>a.order-b.order)}
 async function saveSpread(original,result){
  const order=spreads.length?Math.max(...spreads.map(s=>s.order))+1:1;
  const entry={id:crypto.randomUUID(),order,original,...result,created:Date.now()};
- await dbPut(entry);spreads.push(entry);lastAt=performance.now();await render();updateOcrUI();runSearch();return entry;
+ await dbPut(entry);spreads.push(entry);await render(entry);updateOcrUI();runSearch();return entry;
 }
-async function addSpread(original,imported=false,expected=null){
+async function addSpread(original,imported=false,expected=null,source=null){
  if(busy||ocrRunning)return false;busy=true;
  try{
   let result;
   try{
-   result=await splitImage(original);
-   if(expected&&quadDifference(result.quad,expected)>.035)throw Error('拍摄瞬间纸张边界发生变化');
+   result=await splitImage(original,null,null,null,source,expected);
   }catch(e){
    if(!imported){status('未确认四边 · 请勿翻页，正在重试',auto);toast(e.message);return false}
    await saveSpread(original,{pages:[],layout:'unknown',pending:true,cropReview:true,layoutReview:true,cropVersion:5,version:5});
@@ -82,7 +85,7 @@ async function addSpread(original,imported=false,expected=null){
  finally{busy=false}
 }
 async function changeCaptureLayout(capture,layout){
- if(busy||ocrRunning)return;busy=true;
+ if(busy||taking||ocrRunning)return;busy=true;
  try{
   const result=await splitImage(capture.original,capture.quad||null,capture.center??null,layout);
   const updated={...capture,...result};delete updated.ocrLeft;delete updated.ocrRight;
@@ -92,55 +95,130 @@ async function changeCaptureLayout(capture,layout){
 }
 async function deleteOnePage(capture,pageId){
  if(busy||ocrRunning)return;
- if(!confirm('删除这一页？原始照片仍会保留在本次拍摄记录中。'))return;
+ if(!confirm(capture.pages.length===1?'这是本次拍摄的最后一页，删除将一并移除原图。确定删除吗？':'删除这一页？原始照片仍会保留在本次拍摄记录中。'))return;
  const remaining=capture.pages.filter(p=>p.id!==pageId);
  if(remaining.length===0){await dbDelete(capture.id);spreads=spreads.filter(x=>x.id!==capture.id)}
  else{const updated={...capture,pages:remaining,layout:'single',pending:false};await dbPut(updated);Object.assign(capture,updated)}
  await render();updateOcrUI();runSearch();
 }
 
-function captureCanvas(){if(!video.videoWidth)throw Error('摄像头未就绪');const c=document.createElement('canvas');c.width=video.videoWidth;c.height=video.videoHeight;c.getContext('2d',{alpha:false}).drawImage(video,0,0,c.width,c.height);return c}
-let taking=false,retryAt=0;
-async function captureNow(){if(busy||taking||ocrRunning||!video.videoWidth)return;taking=true;try{const frame=readFrame(),expected=$('cropMode').value==='auto'&&auto?liveQuad:null;const canvas=captureCanvas();const blob=await canvasBlob(canvas,.94);canvas.width=canvas.height=1;const ok=await addSpread(blob,false,expected);if(ok){lastCaptured=frame;initialReady=true;motionSeen=false;stableAt=performance.now()}else{retryAt=performance.now()+1200;edgeMatches=0}}catch(e){toast(e.message);retryAt=performance.now()+1200}finally{taking=false}}
-function readFrame(){if(video.readyState<2)return null;sampleCtx.drawImage(video,0,0,64,48);const rgba=sampleCtx.getImageData(0,0,64,48).data;const out=new Uint8Array(64*48);for(let i=0;i<out.length;i++)out[i]=(rgba[i*4]*3+rgba[i*4+1]*6+rgba[i*4+2])/10;return out}
-function difference(a,b){if(!a||!b)return 255;let total=0;for(let i=0;i<a.length;i+=2)total+=Math.abs(a[i]-b[i]);return total/(a.length/2)}
-function drawGuide(){const w=guide.clientWidth,h=guide.clientHeight;if(!w||!h)return;const ratio=window.devicePixelRatio||1;guide.width=Math.round(w*ratio);guide.height=Math.round(h*ratio);const c=guide.getContext('2d');c.scale(ratio,ratio);const split=Number($('split').value)/100;const m=Number($('margin').value)/100;const rect=video.getBoundingClientRect(),wrap=$('cameraFrame').getBoundingClientRect();let x=0,y=0,vw=w,vh=h;if(video.videoWidth&&video.videoHeight){const scale=Math.min(w/video.videoWidth,h/video.videoHeight);vw=video.videoWidth*scale;vh=video.videoHeight*scale;x=(w-vw)/2;y=(h-vh)/2}const mode=$('cropMode').value,q=mode==='auto'?liveQuad:mode==='fixed'?fixedQuad:[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];if(!q)return;const p=q.map(([a,b])=>[x+vw*a,y+vh*b]);c.strokeStyle=mode==='auto'&&edgeMatches<2?'#ffbd4a':'#4ef6b0';c.lineWidth=2;c.setLineDash([8,5]);c.beginPath();c.moveTo(...p[0]);p.slice(1).forEach(k=>c.lineTo(...k));c.closePath();c.stroke();if($('pageMode').value!=='double')return;c.strokeStyle='#ffd761';c.beginPath();const lerp=(a,b)=>[a[0]+(b[0]-a[0])*split,a[1]+(b[1]-a[1])*split];c.moveTo(...lerp(p[0],p[1]));c.lineTo(...lerp(p[3],p[2]));c.stroke();}
-let lastDetect=0;
-function tick(time){animation=requestAnimationFrame(tick);if(!stream||busy||taking||ocrRunning)return;
- if(time-lastDetect>420&&video.videoWidth&&$('cropMode').value==='auto'){
-   lastDetect=time;const q=detectBook(video,video.videoWidth,video.videoHeight);
-   edgeMatches=q?(quadDifference(q,liveQuad)<.020?edgeMatches+1:1):0;liveQuad=q;drawGuide();
-   $('cropStatus').textContent=!q?'未确认四条边：请保持书本完整入镜、使用深色背景':edgeMatches<2?'黄色：正在确认边界':'绿色：边界已连续确认';
- }
- if(!auto||time-frameClock<95)return;frameClock=time;const current=readFrame();if(!current)return;const delta=difference(current,lastFrame);lastFrame=current;
- if(delta>5){motionSeen=true;stableAt=0;edgeMatches=0;status('检测到翻页 · 等待稳定',true);return}
- if(delta>2.8){stableAt=0;edgeMatches=0;status('正在稳定画面',true);return}
- if(!stableAt)stableAt=time;
- if(time-stableAt<Number($('stability').value)){status('书页静止检测中',true);return}
- if(time-lastAt<1300||time<retryAt)return;
- const changed=difference(current,lastCaptured);
- if((!initialReady||motionSeen)&&(!lastCaptured||changed>2.5)){
-   if($('cropMode').value==='auto'&&(!liveQuad||edgeMatches<2)){status('等待可靠四边 · 请勿翻页',true);return}
-   status('边界已确认 · 正在拍照',true);captureNow();
- }else status('等待翻页',true);
+function captureCanvas(){if(!video.videoWidth)throw Error('摄像头未就绪');const c=document.createElement('canvas');c.width=video.videoWidth;c.height=video.videoHeight;c.getContext('2d',{alpha:false,willReadFrequently:true}).drawImage(video,0,0,c.width,c.height);return c}
+let taking=false,retryAt=0,lastDetect=-Infinity,frameClock=0,savedUntil=0;
+const edges=new EdgeTracker(),turn=new TurnDetector();
+const scanner=previewScanner((q,time)=>{
+ if(!stream||$('cropMode').value!=='auto'||taking||busy)return;
+ const now=performance.now();
+ if(now-time>700)return;
+ edges.observe(q,time);
+ drawGuide();
+ const message=edges.ready(now)?'绿框已锁定四边，翻页后请移开手。':
+   edges.quad?'黄框正在复核边界，请保持书本不动。':'四边尚未入镜或对比太弱。请让四周露出一圈桌面，避开反光。';
+ if($('cropStatus').textContent!==message)$('cropStatus').textContent=message;
+});
+function resetPreview(forgetPage=false){
+ scanner.reset();edges.reset();turn.reset(forgetPage);
+ lastDetect=-Infinity;frameClock=0;retryAt=0;savedUntil=0;drawGuide();
 }
-async function startCamera(){if(!navigator.mediaDevices?.getUserMedia){toast('需要 HTTPS 或 localhost 才能使用摄像头');return}try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160},frameRate:{ideal:15,max:30}}});video.srcObject=stream;await video.play();$('emptyCamera').style.display='none';$('cameraRes').textContent=`${video.videoWidth}×${video.videoHeight}`;$('startCamera').disabled=true;$('stopCamera').disabled=false;$('capture').disabled=false;$('toggleAuto').disabled=false;lastFrame=null;lastCaptured=null;motionSeen=false;initialReady=false;stableAt=0;lastAt=0;status('摄像头已开启');drawGuide();cancelAnimationFrame(animation);animation=requestAnimationFrame(tick)}catch(e){toast('摄像头打开失败：'+e.message)}}
-function stopCamera(){auto=false;liveQuad=null;edgeMatches=0;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;cancelAnimationFrame(animation);$('emptyCamera').style.display='';$('startCamera').disabled=false;$('stopCamera').disabled=true;$('capture').disabled=true;$('toggleAuto').disabled=true;$('toggleAuto').textContent='开启自动拍摄';status('未启动')}
+function readFrame(){
+ if(video.readyState<2)return null;
+ sampleCtx.drawImage(video,0,0,WIDTH,HEIGHT);
+ return frameFromPixels(sampleCtx.getImageData(0,0,WIDTH,HEIGHT).data,outline());
+}
+async function captureNow(automatic=false,frame=null){
+ if(busy||taking||ocrRunning||!video.videoWidth||video.readyState<2)return;
+ taking=true;
+ let canvas;
+ try{
+  frame=frame||readFrame();
+  const expected=$('cropMode').value==='auto'&&automatic?edges.quad:null;
+  canvas=captureCanvas();
+  const blob=await canvasBlob(canvas,.94);
+  const ok=await addSpread(blob,false,expected,canvas);
+  if(ok){
+    turn.commit(frame);
+    savedUntil=performance.now()+950;
+  }else{
+    retryAt=performance.now()+350;
+    edges.reset();turn.reset();
+  }
+ }catch(e){
+   toast(e.message);retryAt=performance.now()+600;turn.reset();
+ }finally{
+   if(canvas)canvas.width=canvas.height=1;
+   taking=false;lastDetect=-Infinity;
+ }
+}
+function outline(){
+ const mode=$('cropMode').value,m=Number($('margin').value)/100;
+ return mode==='auto'?edges.quad:mode==='fixed'?fixedQuad:[[m,m],[1-m,m],[1-m,1-m],[m,1-m]];
+}
+function drawGuide(){
+ const w=guide.clientWidth,h=guide.clientHeight;
+ if(!w||!h)return;
+ const ratio=window.devicePixelRatio||1;
+ if(guide.width!==Math.round(w*ratio)||guide.height!==Math.round(h*ratio)){
+  guide.width=Math.round(w*ratio);guide.height=Math.round(h*ratio);
+ }
+ const c=guide.getContext('2d');
+ c.setTransform(ratio,0,0,ratio,0,0);c.clearRect(0,0,w,h);
+ const q=outline();
+ if(!stream||!q||!video.videoWidth||!video.videoHeight)return;
+ const scale=Math.min(w/video.videoWidth,h/video.videoHeight);
+ const vw=video.videoWidth*scale,vh=video.videoHeight*scale;
+ const project=([a,b])=>[(w-vw)/2+vw*a,(h-vh)/2+vh*b];
+ const p=q.map(project),locked=$('cropMode').value!=='auto'||edges.ready(performance.now());
+ c.strokeStyle=locked?'#4ef6b0':'#ffbd4a';c.lineWidth=locked?3:2;
+ c.setLineDash(locked?[]:[8,5]);
+ c.beginPath();c.moveTo(...p[0]);p.slice(1).forEach(k=>c.lineTo(...k));c.closePath();c.stroke();
+ if($('pageMode').value!=='double')return;
+ const [left]=splitQuad(q,Number($('split').value)/100);
+ c.strokeStyle='#ffd761';c.beginPath();c.moveTo(...project(left[1]));c.lineTo(...project(left[2]));c.stroke();
+}
+function tick(time){
+ animation=requestAnimationFrame(tick);
+ if(!stream||busy||taking||ocrRunning||video.readyState<2||!video.videoWidth)return;
+ const check=$('cropMode').value==='auto';
+ if(check&&time-lastDetect>=(edges.ready(time)?230:145)){
+   lastDetect=time;
+   scanner.inspect(video,time);
+   if(edges.hits>=2&&!edges.ready(time))drawGuide();
+ }
+ if(!auto||time-frameClock<75||time<retryAt)return;
+ frameClock=time;
+ const current=readFrame();if(!current)return;
+ const state=turn.sample(current,time,Number($('stability').value),$('sensitivity').value);
+ if(state==='moving'){savedUntil=0;status('画面变化中 · 等待稳定',true);return}
+ if(time<savedUntil&&state!=='ready')return;
+ if(check&&!edges.ready(time)){
+   status(edges.quad?'正在确认四边':'寻找四边 · 书本四周留空',true);return;
+ }
+ if(!outline()){status('请先校准固定四角',true);return}
+ if(state==='settling'){status('已找到四边 · 等待稳定',true);return}
+ if(state==='same'){status('等待翻页',true);return}
+ status('正在拍摄 · 请勿翻页',true);
+ captureNow(true,current);
+}
+async function startCamera(){if(!navigator.mediaDevices?.getUserMedia){toast('需要 HTTPS 或 localhost 才能使用摄像头');return}try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160},frameRate:{ideal:15,max:30}}});video.srcObject=stream;await video.play();$('emptyCamera').style.display='none';$('cameraRes').textContent=`${video.videoWidth}×${video.videoHeight}`;$('startCamera').disabled=true;$('stopCamera').disabled=false;$('capture').disabled=false;$('toggleAuto').disabled=false;resetPreview(true);status('摄像头已开启');drawGuide();cancelAnimationFrame(animation);animation=requestAnimationFrame(tick)}catch(e){toast('摄像头打开失败：'+e.message)}}
+function stopCamera(){auto=false;stream?.getTracks().forEach(t=>t.stop());stream=null;resetPreview(true);video.srcObject=null;cancelAnimationFrame(animation);$('emptyCamera').style.display='';$('startCamera').disabled=false;$('stopCamera').disabled=true;$('capture').disabled=true;$('toggleAuto').disabled=true;$('toggleAuto').textContent='开启自动拍摄';status('未启动')}
 function download(blob,name){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
 function filename(){return ($('bookTitle').value.trim()||'BookScan').replace(/[\\/:*?"<>|]/g,'_').slice(0,80)}
 function pageSequence(){return pageRecords().map(({page})=>page.image)}
 let galleryUrls=[];
-async function render(){
- for(const url of galleryUrls)URL.revokeObjectURL(url);galleryUrls=[];
+async function render(added=null){
+ if(!added){
+  for(const url of galleryUrls)URL.revokeObjectURL(url);
+  galleryUrls=[];
+ }
  const captures=sorted(),ready=captures.filter(readyCapture),total=ready.reduce((n,s)=>n+s.pages.length,0);
  $('spreadCount').textContent=String(ready.length);$('pageCount').textContent=String(total);
  const unresolved=captures.length-ready.length;
  $('pageCountHeader').textContent=total+' 页'+(unresolved?` · ${unresolved} 次拍摄待确认`:'');
  $('exportPdf').disabled=!total||unresolved>0;
- $('resplit').disabled=!captures.length;$('downloadBackup').disabled=!captures.length;$('gallery').replaceChildren();
+ $('resplit').disabled=!captures.length;$('downloadBackup').disabled=!captures.length;
+ if(!added||captures.length===1)$('gallery').replaceChildren();
  if(!captures.length){$('gallery').innerHTML='<div class="empty-gallery">尚无扫描页。可导入单页封面或打开的双页书本照片。</div>';return}
- let number=0;
- for(let n=0;n<captures.length;n++){
+ let number=added?total-(readyCapture(added)?added.pages.length:0):0;
+ for(let n=added?captures.length-1:0;n<captures.length;n++){
   const capture=captures[n];const items=readyCapture(capture)?orderedPages(capture,$('direction').value):[null];
   for(const page of items){
    if(page)number++;
@@ -152,8 +230,8 @@ async function render(){
      `第 ${n+1} 次拍摄 · ${capture.cropReview?'裁边待修正':'单双页待确认'}`;
    const actions=document.createElement('div');actions.className='page-actions';
    const btn=(label,fn,cls='')=>{const b=document.createElement('button');b.textContent=label;if(cls)b.className=cls;b.onclick=fn;actions.append(b)};
-   btn('改单页',()=>changeCaptureLayout(capture,'single'));
-   btn('改双页',()=>changeCaptureLayout(capture,'double'));
+   if(!page||page.side!=='S')btn('改单页',()=>changeCaptureLayout(capture,'single'));
+   if(!page||capture.pages.length!==2)btn('改双页',()=>changeCaptureLayout(capture,'double'));
    btn('修正裁边',()=>openCrop(capture));
    if(page){
     btn('文字/校对',()=>openOcrEditor(capture.id,page.id));
@@ -195,7 +273,7 @@ async function resplitAll(){
 
 // Original photos are exported individually through the browser share/download manager.
 async function backupOriginals(){if(!spreads.length)return;if(!confirm('将逐张下载拍摄原图。iPad Safari 可能要求允许多个下载项目。继续吗？'))return;let i=0;for(const spread of sorted()){download(spread.original,`${filename()}_原图_${String(++i).padStart(4,'0')}.jpg`);await new Promise(r=>setTimeout(r,250))}toast(`已请求下载 ${i} 张原图；请检查浏览器是否拦截批量下载`)}
-async function undo(){if(busy||ocrRunning){toast('请先停止文字识别');return}const last=sorted().at(-1);if(!last)return;await dbDelete(last.id);spreads=spreads.filter(s=>s.id!==last.id);await render();updateOcrUI();runSearch();toast('已撤销最后一组')}
+async function undo(){if(busy||ocrRunning){toast('请先停止文字识别');return}const last=sorted().at(-1);if(!last)return;await dbDelete(last.id);spreads=spreads.filter(s=>s.id!==last.id);auto=false;$('toggleAuto').textContent='开启自动拍摄';turn.reset(true);await render();updateOcrUI();runSearch();toast('已撤销最后一组')}
 
 // Search index lives alongside image blobs in the existing IndexedDB spread records.
 // The OCR result is text-only and never leaves the device; OCR files arrive from a public CDN.
@@ -297,5 +375,5 @@ async function saveOcrEditor(){
   if(!page)return;busy=true;try{await savePageText(page,$('ocrText').value);updateOcrUI();runSearch();toast('文字校对已保存到本机')}catch(error){toast('保存失败：'+error.message)}finally{busy=false}
 }
 
-async function init(){initCrop();loadSettings();try{db=await openDB();spreads=(await dbAll()).map(normalizeRecord);await render();updateOcrUI()}catch(e){toast('本机存储不可用：'+e.message)}$('startCamera').onclick=startCamera;$('stopCamera').onclick=stopCamera;$('capture').onclick=captureNow;$('toggleAuto').onclick=()=>{auto=!auto;$('toggleAuto').textContent=auto?'暂停自动拍摄':'开启自动拍摄';lastFrame=null;lastCaptured=null;stableAt=0;motionSeen=false;initialReady=false;lastAt=0;edgeMatches=0;retryAt=0;status(auto?'自动拍摄已开启':'自动拍摄已暂停',auto)};$('undo').onclick=undo;$('fileInput').onchange=async e=>{await processFiles([...e.target.files]);e.target.value=''};$('exportPdf').onclick=exportPdf;$('resplit').onclick=resplitAll;$('downloadBackup').onclick=backupOriginals;$('clearAll').onclick=async()=>{if(busy||ocrRunning){toast('请先停止当前处理');return}if(!spreads.length)return;if(!confirm('永久删除当前所有扫描记录和原始照片？建议先导出 PDF 与备份。'))return;for(const s of spreads)await dbDelete(s.id);spreads=[];await render();updateOcrUI();$('searchResults').replaceChildren();toast('当前书籍已清空')};for(const id of ['split','margin','stability','quality','bookTitle','direction','pageMode'])$(id).addEventListener('change',async()=>{updateOutputs();await persistSettings();if(id==='direction'){await render();updateOcrUI();runSearch()}});$('startOcr').onclick=startOCR;$('stopOcr').onclick=()=>{ocrStopRequested=true;$('ocrProgress').textContent='停止请求已收到；当前页完成后退出'};$('searchButton').onclick=runSearch;$('searchInput').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,180)});$('ocrLanguage').addEventListener('change',updateOcrUI);$('closeEditor').onclick=()=>{$('ocrEditor').hidden=true;editorPage=null};$('saveOcrText').onclick=saveOcrEditor;window.addEventListener('resize',drawGuide);document.addEventListener('visibilitychange',()=>{if(document.hidden&&auto){auto=false;$('toggleAuto').textContent='开启自动拍摄';status('已暂停：页面进入后台')}});if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{})}
+async function init(){initCrop();loadSettings();try{db=await openDB();spreads=(await dbAll()).map(normalizeRecord);await render();updateOcrUI()}catch(e){toast('本机存储不可用：'+e.message)}$('startCamera').onclick=startCamera;$('stopCamera').onclick=stopCamera;$('capture').onclick=()=>captureNow();$('toggleAuto').onclick=()=>{auto=!auto;$('toggleAuto').textContent=auto?'暂停自动拍摄':'开启自动拍摄';turn.reset();retryAt=0;savedUntil=0;lastDetect=-Infinity;status(auto?'自动拍摄已开启':'自动拍摄已暂停',auto)};$('undo').onclick=undo;$('fileInput').onchange=async e=>{await processFiles([...e.target.files]);e.target.value=''};$('exportPdf').onclick=exportPdf;$('resplit').onclick=resplitAll;$('downloadBackup').onclick=backupOriginals;$('clearAll').onclick=async()=>{if(busy||ocrRunning){toast('请先停止当前处理');return}if(!spreads.length)return;if(!confirm('永久删除当前所有扫描记录和原始照片？建议先导出 PDF 与备份。'))return;for(const s of spreads)await dbDelete(s.id);spreads=[];turn.reset(true);await render();updateOcrUI();$('searchResults').replaceChildren();toast('当前书籍已清空')};for(const id of ['split','margin','stability','sensitivity','quality','bookTitle','direction','pageMode'])$(id).addEventListener('change',async()=>{updateOutputs();await persistSettings();if(id==='direction'){await render();updateOcrUI();runSearch()}});$('startOcr').onclick=startOCR;$('stopOcr').onclick=()=>{ocrStopRequested=true;$('ocrProgress').textContent='停止请求已收到；当前页完成后退出'};$('searchButton').onclick=runSearch;$('searchInput').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,180)});$('ocrLanguage').addEventListener('change',updateOcrUI);$('closeEditor').onclick=()=>{$('ocrEditor').hidden=true;editorPage=null};$('saveOcrText').onclick=saveOcrEditor;window.addEventListener('resize',drawGuide);document.addEventListener('visibilitychange',()=>{if(document.hidden&&auto){auto=false;$('toggleAuto').textContent='开启自动拍摄';status('已暂停：页面进入后台')}});if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{})}
 init();
